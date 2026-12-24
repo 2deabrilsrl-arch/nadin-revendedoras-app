@@ -1,12 +1,14 @@
 // Cola de consolidaciones que esperan remito en Dragonfish (solo para el puente).
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { bridgeAutorizado, noAutorizado, partirSku, MAX_INTENTOS } from '@/lib/dragonfish';
+import { bridgeAutorizado, noAutorizado, agruparLineas, leerIds, pedidosYaEnviados, MAX_INTENTOS } from '@/lib/dragonfish';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: Request) {
   if (!bridgeAutorizado(req)) return noAutorizado();
+  // ?unir=1: el puente suma el pedido al último remito sin factura, así que hay que separar los pedidos repetidos
+  const unir = new URL(req.url).searchParams.get('unir') === '1';
 
   // Las que quedaron "procesando" más de 15 min (el puente se cortó) vuelven a la cola
   await prisma.consolidacion.updateMany({
@@ -23,6 +25,9 @@ export async function GET(req: Request) {
 
   const out = [];
   for (const c of candidatas) {
+    const previos = unir ? await pedidosYaEnviados(c) : null;
+    if (previos?.esperar) continue; // sigue en la cola hasta que el envío anterior tenga su remito
+
     // Reservamos la consolidación para que no la tome otra corrida
     const lock = await prisma.consolidacion.updateMany({
       where: { id: c.id, dfEstado: 'pendiente' },
@@ -30,20 +35,15 @@ export async function GET(req: Request) {
     });
     if (!lock.count) continue;
 
-    let ids: string[] = [];
-    try { ids = JSON.parse(c.pedidoIds); } catch { ids = []; }
-    const lineas = await prisma.linea.findMany({ where: { pedidoId: { in: ids } } });
+    const ids = leerIds(c.pedidoIds);
+    const todas = await prisma.linea.findMany({ where: { pedidoId: { in: ids } } });
+    const { lineas, sinCodigo } = agruparLineas(todas.filter((l) => !previos?.repetidos.has(l.pedidoId)));
 
-    // Agrupamos por SKU (la misma prenda en varios pedidos = una sola línea)
-    const porSku = new Map<string, { sku: string; articulo: string; color: string; talle: string; nombre: string; cantidad: number; precio: number }>();
-    const sinCodigo: string[] = [];
-    for (const l of lineas) {
-      const p = partirSku(l.sku);
-      if (!p) { sinCodigo.push(`${l.name} (${l.sku || 'sin SKU'})`); continue; }
-      const prev = porSku.get(l.sku!);
-      if (prev) prev.cantidad += l.qty;
-      else porSku.set(l.sku!, { sku: l.sku!, ...p, nombre: l.name, cantidad: l.qty, precio: l.mayorista });
-    }
+    // Los repetidos van aparte, por remito: el puente los vuelve a cargar solo si ese remito ya no existe
+    const repetidos = Array.from(new Set(previos ? Array.from(previos.repetidos.values()) : [])).map((comprobante) => {
+      const deEste = ids.filter((id) => previos!.repetidos.get(id) === comprobante);
+      return { comprobante, pedidos: deEste.length, lineas: agruparLineas(todas.filter((l) => deEste.includes(l.pedidoId))).lineas };
+    });
 
     out.push({
       id: c.id,
@@ -55,8 +55,9 @@ export async function GET(req: Request) {
       transporte: c.transporteNombre,
       total: c.totalMayorista,
       cantidadPedidos: ids.length,
-      lineas: Array.from(porSku.values()),
+      lineas,
       sinCodigo,
+      ...(unir ? { repetidos, intentos: c.dfIntentos } : {}),
     });
   }
 

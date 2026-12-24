@@ -1,7 +1,8 @@
 // El puente informa el resultado de generar el remito en Dragonfish.
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { bridgeAutorizado, noAutorizado, MAX_INTENTOS, notificarFaltantes, Faltante } from '@/lib/dragonfish';
+import { bridgeAutorizado, noAutorizado, MAX_INTENTOS, notificarFaltantes, leerIds, type Faltante } from '@/lib/dragonfish';
+import { avisoPisado, avisoUnion, leerRepetidos, leerUnion } from '@/lib/dragonfish-avisos';
 import { sendAvisoNadin } from '@/lib/email';
 
 export const dynamic = 'force-dynamic';
@@ -12,9 +13,23 @@ export async function POST(req: Request) {
   const id = String(b.id || '');
   const c = await prisma.consolidacion.findUnique({
     where: { id },
-    select: { id: true, dfIntentos: true, dfError: true, user: { select: { name: true } } },
+    select: { id: true, dfEstado: true, dfIntentos: true, dfError: true, pedidoIds: true, formaPago: true, tipoEnvio: true, transporteNombre: true, user: { select: { name: true } } },
   });
   if (!c) return NextResponse.json({ error: 'No existe' }, { status: 404 });
+
+  const pedido = {
+    referencia: `APP-${c.id.slice(-8).toUpperCase()}`, revendedora: c.user?.name || 'una revendedora',
+    formaPago: c.formaPago, tipoEnvio: c.tipoEnvio, transporte: c.transporteNombre,
+  };
+  const comprobante = String(b.comprobante || '').slice(0, 60);
+
+  // El remito unido perdió lo agregado: solo se avisa. Si el mail falla, el puente lo vuelve a informar
+  if (b.pisado) {
+    const lineas = await prisma.linea.findMany({ where: { pedidoId: { in: leerIds(c.pedidoIds) } } });
+    const m = avisoPisado(pedido, comprobante, lineas);
+    await sendAvisoNadin(m.asunto, m.html);
+    return NextResponse.json({ ok: true });
+  }
 
   // Productos sin stock que el puente sacó del remito
   const faltantes: Faltante[] = Array.isArray(b.faltantes)
@@ -27,12 +42,25 @@ export async function POST(req: Request) {
   const avisar = faltantes.length > 0 && !yaAvisado?.dfFaltantes;
 
   if (b.ok) {
+    // Aviso a Nadin (una sola vez): qué se sumó y a qué remito. Va antes de marcarlo como generado: si el mail
+    // falla, el puente reintenta el informe (el remito no se vuelve a tocar). En el último intento sigue igual.
+    const aviso = c.dfEstado === 'generado' ? null
+      : avisoUnion(pedido, comprobante, leerUnion(b.unido), leerRepetidos(b.repetidos), b.noUnido ? String(b.noUnido).slice(0, 1000) : null);
+    let errorAviso: string | null = null;
+    if (aviso) {
+      try { await sendAvisoNadin(aviso.asunto, aviso.html); }
+      catch (e: any) {
+        console.error('Aviso remito unido:', e);
+        if (c.dfIntentos < MAX_INTENTOS - 2) return NextResponse.json({ error: 'No se pudo mandar el aviso a Nadin' }, { status: 502 });
+        errorAviso = `No se pudo mandar el mail de aviso: ${aviso.asunto}`;
+      }
+    }
     await prisma.consolidacion.update({
       where: { id },
       data: {
         dfEstado: 'generado',
-        dfComprobante: String(b.comprobante || '').slice(0, 60) || null,
-        dfError: null,
+        dfComprobante: comprobante || null,
+        dfError: errorAviso,
         dfActualizadoAt: new Date(),
         ...(faltantes.length ? { dfFaltantes: faltantes as any } : {}),
       },

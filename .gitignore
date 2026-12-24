@@ -13,5 +13,7 @@ build/
 dragonfish-bridge/config.json
 dragonfish-bridge/enviados.json
 dragonfish-bridge/logs/
+dragonfish-bridge/unidos.json
+dragonfish-bridge/respaldos/
 dragonfish-bridge/bridge.lock
 tsconfig.tsbuildinfo

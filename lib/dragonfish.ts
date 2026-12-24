@@ -30,6 +30,51 @@ export function partirSku(sku: string | null | undefined) {
   return { articulo: partes[0].trim(), color: partes[1].trim(), talle: partes[2].trim() };
 }
 
+export interface LineaRemito { sku: string; articulo: string; color: string; talle: string; nombre: string; cantidad: number; precio: number }
+
+/** Agrupa por SKU (la misma prenda en varios pedidos = una sola línea). */
+export function agruparLineas(lineas: { sku: string | null; name: string; qty: number; mayorista: number }[]) {
+  const porSku = new Map<string, LineaRemito>();
+  const sinCodigo: string[] = [];
+  for (const l of lineas) {
+    const p = partirSku(l.sku);
+    if (!p) { sinCodigo.push(`${l.name} (${l.sku || 'sin SKU'})`); continue; }
+    const prev = porSku.get(l.sku!);
+    if (prev) prev.cantidad += l.qty;
+    else porSku.set(l.sku!, { sku: l.sku!, ...p, nombre: l.name, cantidad: l.qty, precio: l.mayorista });
+  }
+  return { lineas: Array.from(porSku.values()), sinCodigo };
+}
+
+export function leerIds(pedidoIds: string): string[] {
+  try { const v = JSON.parse(pedidoIds); return Array.isArray(v) ? v.map(String) : []; } catch { return []; }
+}
+
+/**
+ * Pedidos de este envío que la revendedora ya había mandado en otro anterior (la app deja volver a elegirlos).
+ * Al unir remitos, sin esto se cargarían dos veces en el mismo remito.
+ *  - esperar: el envío anterior todavía no tiene remito; hay que procesarlo primero.
+ *  - repetidos: pedido -> remito donde ya está (el puente confirma en Dragonfish que siga vivo).
+ */
+export async function pedidosYaEnviados(c: { id: string; userId: string; pedidoIds: string; enviadoAt: Date }) {
+  const ids = leerIds(c.pedidoIds);
+  const anteriores = await prisma.consolidacion.findMany({
+    where: { userId: c.userId, id: { not: c.id }, enviadoAt: { lt: c.enviadoAt }, estado: { not: 'cancelado' }, dfEstado: { in: ['generado', 'pendiente', 'procesando'] } },
+    orderBy: { enviadoAt: 'asc' },
+    select: { pedidoIds: true, dfEstado: true, dfComprobante: true, dfIntentos: true },
+  });
+  const repetidos = new Map<string, string>();
+  let esperar = false;
+  for (const a of anteriores) {
+    for (const id of leerIds(a.pedidoIds)) {
+      if (!ids.includes(id)) continue;
+      if (a.dfEstado === 'generado') { if (a.dfComprobante) repetidos.set(id, a.dfComprobante); }
+      else if (a.dfIntentos < MAX_INTENTOS) esperar = true;
+    }
+  }
+  return { esperar, repetidos };
+}
+
 export interface Faltante { sku: string; nombre?: string; pedida: number; enviada: number }
 
 /**

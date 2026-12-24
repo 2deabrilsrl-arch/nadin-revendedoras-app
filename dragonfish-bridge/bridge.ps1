@@ -3,7 +3,8 @@
   ------------------------------------------------------------
   1. Pide a la app las consolidaciones que esperan remito.
   2. Se asegura de que la revendedora exista como cliente (código = DNI, o CUIT sin el verificador).
-  3. Genera el Remito (o Pedido) en la REST API local de Dragonfish.
+  3. Genera el Remito (o Pedido) en la REST API local de Dragonfish. Con "UnirRemitos": true, si el último
+     remito de la clienta no tiene factura, le suma el pedido a ese (ver unir-remitos.ps1).
   4. Le informa a la app el número de comprobante (o el error).
 
   No abre puertos: solo hace pedidos salientes a la app (https) y a localhost:8010.
@@ -29,15 +30,22 @@ function Log($msg) {
   Write-Host $line
 }
 
+# Motivo de un error HTTP. Según la versión de PowerShell y el error, Dragonfish deja el detalle en el cuerpo,
+# en ErrorDetails (PowerShell 5 ya leyó el cuerpo y lo deja ahí) o en la descripción del estado: se miran los tres.
 function Get-ErrorBody($err) {
+  $resp = $err.Exception.Response
+  if (-not $resp) { return $err.Exception.Message }
+  $cuerpo = ''
   try {
-    $resp = $err.Exception.Response
-    if ($resp) {
-      $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())
-      return "HTTP $([int]$resp.StatusCode): " + $reader.ReadToEnd()
-    }
+    $st = $resp.GetResponseStream()
+    if ($st.CanSeek) { $st.Position = 0 }
+    $cuerpo = (New-Object System.IO.StreamReader($st, [System.Text.Encoding]::UTF8)).ReadToEnd()
   } catch {}
-  return $err.Exception.Message
+  if (-not ("" + $cuerpo).Trim() -and $err.ErrorDetails) { $cuerpo = "" + $err.ErrorDetails.Message }
+  $partes = @(("" + $cuerpo).Trim())
+  $estado = ("$($resp.StatusDescription)$($resp.ReasonPhrase)").Trim()
+  if ($estado -and $cuerpo -notlike "*$([System.Management.Automation.WildcardPattern]::Escape($estado))*") { $partes += $estado }
+  return "HTTP $([int]$resp.StatusCode): " + ((@($partes | Where-Object { $_ })) -join ' | ')
 }
 
 function Invoke-Json($method, $url, $headers, $body) {
@@ -198,6 +206,20 @@ function Ajustar-PorStock($dfs, $lineas, $ref) {
   return @{ Lineas = $van; Faltantes = $faltan }
 }
 
+# "R 0001-00030704" (la letra solo si es distinta de la inicial del comprobante)
+function Format-Numero($r, $ini) {
+  $letra = if ($r.Letra -and ("" + $r.Letra).Trim() -ne $ini) { "$($r.Letra) " } else { '' }
+  return "{0} {1}{2:0000}-{3:00000000}" -f $ini, $letra, [int]$r.PuntoDeVenta, [int]$r.Numero
+}
+
+# Unir pedidos al último remito sin factura (apagado si no está en config.json)
+$Unir = ($Cfg.UnirRemitos -eq $true -and $Cfg.Comprobante -ne 'Pedido')
+if ($Unir) {
+  $archivoUnir = Join-Path $Here 'unir-remitos.ps1'
+  if (Test-Path $archivoUnir) { . $archivoUnir }
+  else { Log 'Falta unir-remitos.ps1 en la carpeta del puente: sigo haciendo un remito por pedido'; $Unir = $false }
+}
+
 if ($VerStock) {
   $dfs = Get-DfSession
   $m = Get-StockArticulo $dfs $VerStock
@@ -234,7 +256,9 @@ function Informar($id, $ok, $comprobante, $errorMsg, $definitivo, $extra) {
 }
 
 try {
-  $cola = Invoke-Json 'GET' "$($Cfg.AppUrl)/api/dragonfish/pendientes" $AppHeaders $null
+  if ($Unir -and -not $Cfg.DryRun) { try { Watch-Unidos } catch { Log "No pude controlar los remitos unidos: $(Get-ErrorBody $_)" } }
+
+  $cola = Invoke-Json 'GET' "$($Cfg.AppUrl)/api/dragonfish/pendientes$(if ($Unir) { '?unir=1' })" $AppHeaders $null
   $lista = @($cola.consolidaciones)
   if ($lista.Count -eq 0) { Remove-Item $Lock -ErrorAction SilentlyContinue; exit 0 }
   Log "Pendientes: $($lista.Count)"
@@ -256,8 +280,9 @@ try {
     try {
       # Ya generado en una corrida anterior: solo re-informamos
       if ($Enviados.ContainsKey($c.id)) {
-        $fGuardados = $null
-        if ($Enviados.ContainsKey("$($c.id):faltantes")) { $fGuardados = @{ faltantes = @(("" + $Enviados["$($c.id):faltantes"]) | ConvertFrom-Json) } }
+        $fGuardados = @{}
+        if ($Enviados.ContainsKey("$($c.id):faltantes")) { $fGuardados.faltantes = @(("" + $Enviados["$($c.id):faltantes"]) | ConvertFrom-Json) }
+        if ($Enviados.ContainsKey("$($c.id):unido")) { $fGuardados.unido = ("" + $Enviados["$($c.id):unido"]) | ConvertFrom-Json }
         Informar $c.id $true $Enviados[$c.id] $null $false $fGuardados
         Log "[$($c.referencia)] ya estaba generado ($($Enviados[$c.id])), re-informado"
         continue
@@ -400,6 +425,50 @@ try {
       # Código real de cada artículo en Dragonfish (los "_" del SKU pueden ser espacios)
       foreach ($l in @($c.lineas)) { $l.articulo = Resolver-Articulo $dfs ("" + $l.articulo) $c.referencia }
 
+      # Unir remitos: ¿este pedido ya está en un remito (se cortó antes de confirmarlo)? ¿cuál es el último de la clienta?
+      $ultimo = $null
+      $noUnido = $null
+      $yaCargados = @()
+      if ($Unir) {
+        $remitos = @()
+        try { $remitos = @(Get-RemitosCliente $dfs $codCliente) }
+        catch {
+          # Sin la lista no se sabe si hay que sumar: se reintenta en las próximas corridas y, si sigue, va en remito nuevo
+          $e = Get-ErrorBody $_
+          if ([int]$c.intentos -lt 2) { throw "No pude ver los remitos de la clienta $($codCliente): $e" }
+          $noUnido = "No pude ver los remitos anteriores de la clienta ($e)"
+          Log "[$($c.referencia)] $noUnido"
+        }
+        # Pedidos que ya se habían mandado antes: si ese remito sigue vivo no se cargan otra vez; si lo borraron, sí
+        foreach ($g in @(@($c.repetidos) | Where-Object { $_ })) {
+          $vivo = $remitos | Where-Object { -not (Test-Anulado $_) -and -not (Test-Cancelado $_) -and (Format-Numero $_ 'R') -eq $g.comprobante } | Select-Object -First 1
+          if ($vivo) {
+            $yaCargados += @{ comprobante = $g.comprobante; pedidos = $g.pedidos }
+            Log "[$($c.referencia)] $($g.pedidos) pedidos ya estaban en $($g.comprobante), no se cargan otra vez"
+          }
+          else { $c.lineas = @(@($c.lineas) + @($g.lineas) | Where-Object { $_ }) }
+        }
+        $previo = $remitos | Where-Object { Test-TieneReferencia $_ $c.referencia } | Select-Object -First 1
+        if ($previo) {
+          $numero = Format-Numero $previo 'R'
+          $extra = @{}
+          if ($Enviados.ContainsKey("$($c.id):plan")) { $extra = Get-ExtraDelPlan (("" + $Enviados["$($c.id):plan"]) | ConvertFrom-Json) $previo $c }
+          if (-not $Cfg.DryRun) {
+            $Enviados[$c.id] = $numero
+            Guardar-Enviados
+            $extra.repetidos = $yaCargados
+            Informar $c.id $true $numero $null $false $extra
+          }
+          Log "[$($c.referencia)] el pedido ya estaba en el remito $numero, no se vuelve a cargar"
+          continue
+        }
+        if (@($c.lineas).Count -eq 0 -and $yaCargados.Count) {
+          if (-not $Cfg.DryRun) { Informar $c.id $true $yaCargados[0].comprobante $null $false @{ repetidos = $yaCargados } }
+          continue
+        }
+        $ultimo = Get-UltimoRemito $remitos
+      }
+
       # Stock: lo que no hay se saca del remito y se le avisa a la revendedora (no se frena todo el envío)
       $lineasEnviar = @($c.lineas)
       $faltantes = @()
@@ -412,6 +481,40 @@ try {
         Log "[$($c.referencia)] $msg"
         if (-not $Cfg.DryRun) { Informar $c.id $false $null $msg $true @{ sinStock = $true; faltantes = $faltantes } }
         continue
+      }
+
+      if ($Unir -and -not $noUnido) {
+        if (-not $Cfg.DryRun) {
+          # Se anota qué se va a cargar: si se corta justo al grabar, la próxima corrida lo reconoce
+          $Enviados["$($c.id):plan"] = (@{ lineas = $lineasEnviar; faltantes = $faltantes } | ConvertTo-Json -Compress -Depth 5)
+          Guardar-Enviados
+        }
+        $u = Add-PedidoARemito $dfs $c $ultimo $lineasEnviar $faltantes
+        if ($u.Lineas) { $lineasEnviar = @($u.Lineas) }
+        if ($u.ContainsKey('Faltantes')) { $faltantes = @($u.Faltantes) }
+        if ($u.Estado -eq 'prueba') { continue }
+        if ($u.Estado -eq 'revisar') {
+          Log "[$($c.referencia)] ERROR $($u.Motivo)"
+          Informar $c.id $false $null $u.Motivo $true
+          continue
+        }
+        if ($u.Estado -eq 'sinstock') {
+          Informar $c.id $false $null 'Sin stock de ningún producto del envío' $true @{ sinStock = $true; faltantes = $faltantes }
+          continue
+        }
+        if ($u.Estado -eq 'unido') {
+          $Enviados[$c.id] = $u.Numero
+          $Enviados["$($c.id):unido"] = ($u.Info | ConvertTo-Json -Compress -Depth 5)
+          if ($faltantes.Count) { $Enviados["$($c.id):faltantes"] = ($faltantes | ConvertTo-Json -Compress -Depth 4) }
+          $Enviados.Remove("$($c.id):plan")
+          Guardar-Enviados
+          Add-Unido $c $u.Codigo $u.Numero
+          Informar $c.id $true $u.Numero $null $false @{ faltantes = $faltantes; unido = $u.Info; repetidos = $yaCargados }
+          Log "[$($c.referencia)] OK sumado al remito $($u.Numero) ($($lineasEnviar.Count) líneas, $($faltantes.Count) sin stock)"
+          continue
+        }
+        Log "[$($c.referencia)] remito nuevo: $($u.Motivo)"
+        if ($u.Aviso) { $noUnido = $u.Motivo }
       }
 
       $endpoint = if ($Cfg.Comprobante -eq 'Pedido') { 'Pedido' } else { 'Remito' }
@@ -466,14 +569,12 @@ try {
         continue
       }
 
-      # "R 0001-00030704" (la letra solo si es distinta de la inicial del comprobante)
-      $ini = $endpoint.Substring(0,1)
-      $letra = if ($r.Letra -and ("" + $r.Letra).Trim() -ne $ini) { "$($r.Letra) " } else { '' }
-      $numero = "{0} {1}{2:0000}-{3:00000000}" -f $ini, $letra, [int]$r.PuntoDeVenta, [int]$r.Numero
+      $numero = Format-Numero $r $endpoint.Substring(0,1)
       $Enviados[$c.id] = $numero
       if ($faltantes.Count) { $Enviados["$($c.id):faltantes"] = ($faltantes | ConvertTo-Json -Compress -Depth 4) }
+      $Enviados.Remove("$($c.id):plan")
       Guardar-Enviados
-      Informar $c.id $true $numero $null $false @{ faltantes = $faltantes }
+      Informar $c.id $true $numero $null $false @{ faltantes = $faltantes; noUnido = $noUnido; repetidos = $yaCargados }
       Log "[$($c.referencia)] OK $endpoint $numero ($($detalle.Count) líneas, $($faltantes.Count) sin stock)"
     }
     catch {
