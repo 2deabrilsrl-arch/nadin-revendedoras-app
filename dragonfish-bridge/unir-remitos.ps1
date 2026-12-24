@@ -166,6 +166,10 @@ function Get-Cantidades($renglones) {
   return $m
 }
 
+function Get-Firma($lineas) {
+  return ((@($lineas | Where-Object { $_ } | ForEach-Object { "$(Get-Clave $_.articulo $_.color $_.talle $_.precio)=$([double]$_.cantidad)" }) | Sort-Object) -join ';')
+}
+
 # Compara el remito releído con lo que tenía que quedar. Devuelve los renglones que no coinciden
 function Compare-Remito($antes, $despues, $lineas) {
   $esperado = Get-Cantidades (Get-Renglones $antes)
@@ -262,12 +266,16 @@ function Add-PedidoARemito($dfs, $c, $ultimo, $lineas, $faltantes) {
       if (-not $intacto) {
         return @{ Estado = 'revisar'; Motivo = "El remito $numero cambió mientras le sumaba el pedido y el pedido no quedó. Agregalo a mano. Copia del remito como estaba: $respaldo" }
       }
-      if ($rechazo -and $intento -eq 1 -and $rechazo -match '(?i)stock') {
-        Log "[$($c.referencia)] rechazado por stock, reviso de nuevo"
+      if ($rechazo -and $intento -eq 1) {
+        # Pudo venderse en el salón en el medio. Dragonfish no siempre dice que fue por stock, así que se vuelve
+        # a mirar: si cambió lo que hay, se reintenta una vez con eso
         $aj = Ajustar-PorStock $dfs @($c.lineas) $c.referencia
-        $lineas = @($aj.Lineas); $faltantes = @($aj.Faltantes)
-        if ($lineas.Count -eq 0) { return @{ Estado = 'sinstock'; Faltantes = $faltantes } }
-        continue
+        if ((Get-Firma $aj.Lineas) -ne (Get-Firma $lineas)) {
+          Log "[$($c.referencia)] cambió el stock, reintento con lo que hay"
+          $lineas = @($aj.Lineas); $faltantes = @($aj.Faltantes)
+          if ($lineas.Count -eq 0) { return @{ Estado = 'sinstock'; Faltantes = $faltantes } }
+          continue
+        }
       }
       $detalle = if ($rechazo) { $rechazo.Substring(0, [Math]::Min(300, $rechazo.Length)) } else { 'Dragonfish no guardó el cambio' }
       return @{ Estado = 'crear'; Motivo = "Dragonfish no dejó modificar el remito $numero ($detalle)"; Aviso = $true; Lineas = $lineas; Faltantes = $faltantes }

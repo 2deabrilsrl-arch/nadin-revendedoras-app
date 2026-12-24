@@ -30,18 +30,22 @@ function Log($msg) {
   Write-Host $line
 }
 
+# Motivo de un error HTTP. Según la versión de PowerShell y el error, Dragonfish deja el detalle en el cuerpo,
+# en ErrorDetails (PowerShell 5 ya leyó el cuerpo y lo deja ahí) o en la descripción del estado: se miran los tres.
 function Get-ErrorBody($err) {
+  $resp = $err.Exception.Response
+  if (-not $resp) { return $err.Exception.Message }
+  $cuerpo = ''
   try {
-    $resp = $err.Exception.Response
-    if ($resp) {
-      $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())
-      return "HTTP $([int]$resp.StatusCode): " + $reader.ReadToEnd()
-    }
-  } catch {
-    # PowerShell 7 ya deja el cuerpo de la respuesta leído en ErrorDetails
-    if ($err.ErrorDetails.Message) { return "HTTP $([int]$err.Exception.Response.StatusCode): $($err.ErrorDetails.Message)" }
-  }
-  return $err.Exception.Message
+    $st = $resp.GetResponseStream()
+    if ($st.CanSeek) { $st.Position = 0 }
+    $cuerpo = (New-Object System.IO.StreamReader($st, [System.Text.Encoding]::UTF8)).ReadToEnd()
+  } catch {}
+  if (-not ("" + $cuerpo).Trim() -and $err.ErrorDetails) { $cuerpo = "" + $err.ErrorDetails.Message }
+  $partes = @(("" + $cuerpo).Trim())
+  $estado = ("$($resp.StatusDescription)$($resp.ReasonPhrase)").Trim()
+  if ($estado -and $cuerpo -notlike "*$([System.Management.Automation.WildcardPattern]::Escape($estado))*") { $partes += $estado }
+  return "HTTP $([int]$resp.StatusCode): " + ((@($partes | Where-Object { $_ })) -join ' | ')
 }
 
 function Invoke-Json($method, $url, $headers, $body) {

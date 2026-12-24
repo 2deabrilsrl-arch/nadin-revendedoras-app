@@ -39,6 +39,8 @@ const correr = () => new Promise((ok) => {
   p.stdout.on('data', (d) => { salida += d; }); p.stderr.on('data', (d) => { salida += d; });
   p.on('close', () => ok(salida));
 });
+// El log del puente es UTF-8; la consola de Windows puede mostrar mal los acentos
+const leerLog = () => fs.readdirSync(path.join(dir, 'logs')).map((f) => fs.readFileSync(path.join(dir, 'logs', f), 'utf8')).join('');
 const escrituras = () => df.llamadas.filter((l) => l.ruta.startsWith('/Remito') && l.metodo !== 'GET').map((l) => l.metodo);
 const cant = (r, art) => r.FacturaDetalle.filter((x) => x.Articulo === art).reduce((a, x) => a + x.Cantidad, 0);
 const envio = (id) => base.consolidaciones.find((c) => c.id === id);
@@ -234,17 +236,35 @@ test('sin stock de una parte: suma lo que hay y avisa a la revendedora', async (
   assert.equal(envio('envio0000023').dfFaltantes[0].enviada, 1);
 });
 
-test('se vendió en el salón en el medio: ajusta por stock y reintenta una vez', async () => {
-  const r = df.agregarRemito({ FacturaDetalle: [REN] });
-  let primera = true;
-  df.fallas.PUT = (req, res, c, aplicar, json) => {
-    if (primera) { primera = false; df.stock['AAA|1|S'] = 1; }
-    const [cod, o] = aplicar(); json(cod, o);
-  };
-  mandarEnvio('envio0000024', { p1: [['AAA#1#S', 3, 500]] });
-  const log = await correr();
-  assert.deepEqual(escrituras(), ['PUT', 'PUT'], log);
-  assert.equal(cant(r, 'AAA'), 1);
+for (const [donde, responder] of [
+  ['en el cuerpo', null],
+  ['en la descripción del estado', (res) => { res.writeHead(400, 'No hay stock disponible'); res.end(); }],
+  ['en ningún lado', (res) => { res.writeHead(400); res.end(); }],
+]) {
+  test(`se vendió en el salón en el medio, con el motivo ${donde}: ajusta por stock y reintenta una vez`, async () => {
+    const r = df.agregarRemito({ FacturaDetalle: [REN] });
+    let primera = true;
+    df.fallas.PUT = (req, res, c, aplicar, json) => {
+      if (primera) df.stock['AAA|1|S'] = 1;
+      const [cod, o] = aplicar();
+      if (primera && responder) responder(res); else json(cod, o);
+      primera = false;
+    };
+    mandarEnvio('envio0000024', { p1: [['AAA#1#S', 3, 500]] });
+    const log = await correr();
+    assert.deepEqual(escrituras(), ['PUT', 'PUT'], log);
+    assert.equal(cant(r, 'AAA'), 1);
+    assert.equal(df.remitos.length, 1);
+  });
+}
+
+test('el motivo del rechazo llega al aviso aunque venga en la descripción del estado', async () => {
+  df.agregarRemito({ FacturaDetalle: [REN] });
+  df.fallas.PUT = (req, res) => { res.writeHead(400, 'Comprobante en uso'); res.end(); };
+  mandarEnvio('envio0000032', { p1: [['AAA#1#S', 1, 500]] });
+  await correr();
+  assert.deepEqual(escrituras(), ['PUT', 'POST']);
+  assert.match(base.mails[0].html, /Comprobante en uso/);
 });
 
 test('descuento en el remito: se conserva y el mail lo aclara', async () => {
@@ -306,8 +326,8 @@ test('modo prueba (DryRun): lee, dice qué haría y no graba nada', async () => 
   df.agregarRemito({ FacturaDetalle: [REN] });
   configurar({ DryRun: true });
   mandarEnvio('envio0000030', { p1: [['AAA#1#S', 1, 500]] });
-  const log = await correr();
-  assert.match(log, /\(prueba\) sumaría 1 líneas al remito R 0001-00000100/);
+  await correr();
+  assert.match(leerLog(), /\(prueba\) sumaría 1 líneas al remito R 0001-00000100/);
   assert.deepEqual(escrituras(), []);
   assert.equal(informes.length, 0);
 });
