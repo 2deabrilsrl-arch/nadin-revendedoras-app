@@ -70,10 +70,11 @@ function Test-TieneReferencia($r, $ref) {
 
 # Todos los remitos de una clienta. Dragonfish ignora los filtros que no conoce y devuelve todo:
 # si viene un remito de otra clienta, el filtro no funcionó y no se puede confiar en el resultado.
+# Tampoco los manda ordenados por fecha: hay que leer todas las páginas para saber cuál es el último.
 function Get-RemitosCliente($dfs, $cod) {
   $todos = @()
   $porPagina = 50
-  for ($pag = 1; $pag -le 10; $pag++) {
+  for ($pag = 1; $pag -le 20; $pag++) {
     $url = "$($dfs.Url)/Remito/?Cliente=$([uri]::EscapeDataString($cod))&page=$pag&limit=$porPagina"
     try { $res = (Get-DfUtf8 $url $dfs.Headers).Datos }
     catch { if (Test-No404 $_) { throw }; return $todos }   # 404 = sin remitos (o sin más páginas)
@@ -160,9 +161,9 @@ function New-CuerpoUnido($r, $obs, $lineas) {
 function Get-Clave($articulo, $color, $talle, $precio) {
   return ("{0}|{1}|{2}|{3:0.00}" -f (Txt $articulo), (Txt $color), (Txt $talle), [double]$precio).ToUpper()
 }
-function Get-Cantidades($renglones) {
+function Get-Cantidades($renglones, [switch]$SinPrecio) {
   $m = @{}
-  foreach ($x in @($renglones)) { $k = Get-Clave $x.Articulo $x.Color $x.Talle $x.Precio; $m[$k] = [double]$m[$k] + [double]$x.Cantidad }
+  foreach ($x in @($renglones)) { $k = Get-Clave $x.Articulo $x.Color $x.Talle $(if ($SinPrecio) { 0 } else { $x.Precio }); $m[$k] = [double]$m[$k] + [double]$x.Cantidad }
   return $m
 }
 
@@ -170,14 +171,19 @@ function Get-Firma($lineas) {
   return ((@($lineas | Where-Object { $_ } | ForEach-Object { "$(Get-Clave $_.articulo $_.color $_.talle $_.precio)=$([double]$_.cantidad)" }) | Sort-Object) -join ';')
 }
 
-# Compara el remito releído con lo que tenía que quedar. Devuelve los renglones que no coinciden
-function Compare-Remito($antes, $despues, $lineas) {
-  $esperado = Get-Cantidades (Get-Renglones $antes)
-  foreach ($l in $lineas) { $k = Get-Clave $l.articulo $l.color $l.talle $l.precio; $esperado[$k] = [double]$esperado[$k] + [double]$l.cantidad }
-  $real = Get-Cantidades (Get-Renglones $despues)
+# Compara el remito releído con lo que tenía que quedar. Devuelve los renglones que no coinciden.
+# Dragonfish junta en un solo renglón la misma prenda, y ahí queda un solo precio: por eso las cantidades
+# (lo que no puede fallar) se comparan sin precio, y las diferencias de precio van aparte, como aviso.
+function Compare-Remito($antes, $despues, $lineas, [switch]$ConPrecio) {
+  $esperado = Get-Cantidades (Get-Renglones $antes) -SinPrecio:(-not $ConPrecio)
+  foreach ($l in $lineas) { $k = Get-Clave $l.articulo $l.color $l.talle $(if ($ConPrecio) { $l.precio } else { 0 }); $esperado[$k] = [double]$esperado[$k] + [double]$l.cantidad }
+  $real = Get-Cantidades (Get-Renglones $despues) -SinPrecio:(-not $ConPrecio)
   $difs = @()
   foreach ($k in @(@($esperado.Keys) + @($real.Keys) | Sort-Object -Unique)) {
-    if ([Math]::Abs([double]$esperado[$k] - [double]$real[$k]) -gt 0.001) { $difs += "$k tenía que quedar en $([double]$esperado[$k]) y quedó en $([double]$real[$k])" }
+    if ([Math]::Abs([double]$esperado[$k] - [double]$real[$k]) -gt 0.001) {
+      $que = if ($ConPrecio) { ($k -replace '\|', ' ') } else { (($k -split '\|')[0..2] -join ' ') }
+      $difs += "$que tenía que quedar en $([double]$esperado[$k]) y quedó en $([double]$real[$k])"
+    }
   }
   return $difs
 }
@@ -197,13 +203,20 @@ function New-InfoUnion($antes, $despues, $c, $lineas) {
   if ($pd -gt 0) { $notas += "El remito tiene $pd% de descuento, que ahora también alcanza a lo agregado." }
   $caja = @(Get-Renglones $antes | Where-Object { $_.Articulo -match '^(CONTROL|EMBALAJE|SUC|DOM|CADETE|ENVIO|FLETE)' } | ForEach-Object { (Txt $_.Articulo) })
   if ($caja.Count) { $notas += "El remito ya tenía cargado: $($caja -join ', '). Fijate si la caja ya está armada o despachada." }
-  $yaEstaban = Get-Cantidades (Get-Renglones $antes)
-  $rep = @($lineas | Where-Object { $yaEstaban.ContainsKey((Get-Clave $_.articulo $_.color $_.talle $_.precio)) } | ForEach-Object { "$($_.articulo) $($_.color) $($_.talle)" })
+  $yaEstaban = Get-Cantidades (Get-Renglones $antes) -SinPrecio
+  $rep = @($lineas | Where-Object { $yaEstaban.ContainsKey((Get-Clave $_.articulo $_.color $_.talle 0)) } | ForEach-Object { "$($_.articulo) $($_.color) $($_.talle)" })
   if ($rep.Count) { $notas += "Estos artículos ya estaban en el remito, fijate que no sea un pedido repetido: $($rep -join ', ')." }
   if (("" + $antes.Obs) -match 'Pago: ([^|+]+)' -and $Matches[1].Trim() -ne (Txt $c.formaPago)) { $notas += "Cambia la forma de pago: el remito decía $($Matches[1].Trim()) y este pedido dice $($c.formaPago)." }
   if (("" + $antes.Obs) -match 'Entrega: ([^|+]+)') {
     $entrega = "$($c.tipoEnvio)" + $(if ($c.transporte) { " ($($c.transporte))" } else { '' })
     if ($Matches[1].Trim() -ne $entrega.Trim()) { $notas += "Cambia la entrega: el remito decía $($Matches[1].Trim()) y este pedido dice $entrega." }
+  }
+  if (@(Compare-Remito $antes $despues $lineas -ConPrecio).Count) {
+    $precios = @(foreach ($l in $lineas) {
+      $viejo = Get-Renglones $antes | Where-Object { (Get-Clave $_.Articulo $_.Color $_.Talle 0) -eq (Get-Clave $l.articulo $l.color $l.talle 0) -and [double]$_.Precio -ne [double]$l.precio } | Select-Object -First 1
+      if ($viejo) { "$($l.articulo) $($l.color) $($l.talle) estaba a $([double]$viejo.Precio) y el pedido dice $([double]$l.precio)" }
+    })
+    $notas += "Revisá los precios$(if ($precios.Count) { ': ' + ($precios -join '; ') }). Dragonfish junta la misma prenda en un renglón y deja un solo precio."
   }
   if ((Txt $antes.Motivo) -ne (Txt $Cfg.Motivo)) { $notas += "El remito no era de la app (motivo $(Txt $antes.Motivo))." }
   $agregado = 0.0

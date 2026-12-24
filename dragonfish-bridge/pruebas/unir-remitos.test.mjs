@@ -237,8 +237,8 @@ test('sin stock de una parte: suma lo que hay y avisa a la revendedora', async (
 });
 
 for (const [donde, responder] of [
-  ['en el cuerpo', null],
-  ['en la descripción del estado', (res) => { res.writeHead(400, 'No hay stock disponible'); res.end(); }],
+  ['en la descripción del estado', null],
+  ['en el cuerpo', (res) => { res.writeHead(400, 'Bad Request'); res.end('{"Message":"No hay stock"}'); }],
   ['en ningún lado', (res) => { res.writeHead(400); res.end(); }],
 ]) {
   test(`se vendió en el salón en el medio, con el motivo ${donde}: ajusta por stock y reintenta una vez`, async () => {
@@ -246,8 +246,8 @@ for (const [donde, responder] of [
     let primera = true;
     df.fallas.PUT = (req, res, c, aplicar, json) => {
       if (primera) df.stock['AAA|1|S'] = 1;
-      const [cod, o] = aplicar();
-      if (primera && responder) responder(res); else json(cod, o);
+      const [cod, o, motivo] = aplicar();
+      if (primera && responder) responder(res); else json(cod, o, motivo);
       primera = false;
     };
     mandarEnvio('envio0000024', { p1: [['AAA#1#S', 3, 500]] });
@@ -265,6 +265,40 @@ test('el motivo del rechazo llega al aviso aunque venga en la descripción del e
   await correr();
   assert.deepEqual(escrituras(), ['PUT', 'POST']);
   assert.match(base.mails[0].html, /Comprobante en uso/);
+});
+
+test('misma prenda con otro precio: Dragonfish la junta en un renglón, queda sumada y el mail pide revisar el precio', async () => {
+  const r = df.agregarRemito({ FacturaDetalle: [{ Articulo: 'AAA', Color: '1', Talle: 'S', Cantidad: 1, Precio: 400 }] });
+  mandarEnvio('envio0000033', { p1: [['AAA#1#S', 2, 500]] });
+  await correr();
+  assert.equal(r.FacturaDetalle.length, 1);
+  assert.equal(cant(r, 'AAA'), 3);
+  assert.equal(envio('envio0000033').dfEstado, 'generado');
+  assert.match(base.mails[0].html, /Revisá los precios: AAA 1 S estaba a 400 y el pedido dice 500\./);
+  assert.match(base.mails[0].html, /Estos artículos ya estaban/);
+});
+
+test('remito nuevo rechazado por stock: también ajusta y reintenta', async () => {
+  let primera = true;
+  df.fallas.POST = (req, res, c, aplicar, json) => {
+    if (primera) { primera = false; df.stock['AAA|1|S'] = 1; }
+    json(...aplicar());
+  };
+  mandarEnvio('envio0000034', { p1: [['AAA#1#S', 3, 500]] });
+  const log = await correr();
+  assert.deepEqual(escrituras(), ['POST', 'POST'], log);
+  assert.equal(cant(df.remitos[0], 'AAA'), 1);
+});
+
+test('el último remito no viene en la primera página: igual lo encuentra', async () => {
+  const ultimo = df.agregarRemito({ Numero: 9000, ms: 1797900000000, FacturaDetalle: [REN] });
+  df.remitos.length = 0;
+  for (let i = 0; i < 120; i++) df.facturar(df.agregarRemito({ Numero: 5000 + i, ms: 1797000000000 + i, FacturaDetalle: [REN] }));
+  df.remitos.push(ultimo);
+  mandarEnvio('envio0000035', { p1: [['AAA#1#S', 1, 500]] });
+  await correr();
+  assert.deepEqual(escrituras(), ['PUT']);
+  assert.equal(cant(ultimo, 'AAA'), 1);
 });
 
 test('descuento en el remito: se conserva y el mail lo aclara', async () => {

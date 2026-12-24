@@ -32,7 +32,8 @@ Con `"UnirRemitos": true`, cuando entra un pedido el puente mira **solo el últi
 - Si Dragonfish no deja modificarlo (por ejemplo, si está en uso), hace un remito nuevo y avisa por mail.
 - Si la revendedora vuelve a mandar un pedido que ya estaba en un remito vivo, no lo carga otra vez.
 - Antes de modificar guarda el remito como estaba en `respaldos\`. Después lo relee y compara; si algo no coincide, frena y avisa.
-- Durante 48 horas controla que nadie haya pisado lo agregado (una vendedora con el remito abierto en pantalla). Si pasó, avisa por mail.
+- Dragonfish **no bloquea** un remito abierto en pantalla (probado en la base DEMO): si alguien lo tenía abierto y lo guarda después, puede pisar lo agregado.
+- Por eso, durante 48 horas controla que nadie haya pisado lo agregado (una vendedora con el remito abierto en pantalla). Si pasó, avisa por mail.
 - Si `UnirRemitos` no está o es `false`, trabaja como siempre: un remito por envío.
 
 Para activarlo hacen falta los dos archivos en la carpeta (`bridge.ps1` y `unir-remitos.ps1`) y la app ya publicada con este cambio.

@@ -41,7 +41,7 @@ export function crearDragonfish() {
     const dif = {};
     for (const x of despues) dif[claveStock(x)] = (dif[claveStock(x)] || 0) + x.Cantidad;
     for (const x of antes) dif[claveStock(x)] = (dif[claveStock(x)] || 0) - x.Cantidad;
-    for (const [k, n] of Object.entries(dif)) if (k in df.stock && df.stock[k] < n) return `No hay stock disponible para ${k}`;
+    for (const [k, n] of Object.entries(dif)) if (k in df.stock && df.stock[k] < n) return `Combinacion sin stock o afectada: ${k}`;
     for (const [k, n] of Object.entries(dif)) if (k in df.stock) df.stock[k] -= n;
     return null;
   };
@@ -53,9 +53,13 @@ export function crearDragonfish() {
     const url = new URL(req.url, 'http://x');
     const ruta = url.pathname.replace('/api.Dragonfish', '');
     df.llamadas.push({ metodo: req.method, ruta, query: Object.fromEntries(url.searchParams), cuerpo });
+    // Los rechazos vienen con el cuerpo vacío y el motivo en la descripción del estado (visto en la base DEMO).
     // Sin charset, igual que Dragonfish: el puente tiene que leer bien los acentos
-    const json = (code, o) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
-    const conFalla = (tipo, aplicar) => (df.fallas[tipo] ? df.fallas[tipo](req, res, cuerpo, aplicar, json) : (() => { const [c, o] = aplicar(); json(c, o); })());
+    const json = (code, o, motivo) => {
+      if (motivo) { res.writeHead(code, Buffer.from(motivo, 'utf8').toString('latin1')); return res.end(); }
+      res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o));
+    };
+    const conFalla = (tipo, aplicar) => (df.fallas[tipo] ? df.fallas[tipo](req, res, cuerpo, aplicar, json) : (() => { const [c, o, e] = aplicar(); json(c, o, e); })());
 
     if (ruta === '/Autenticar') return json(200, {});
     let m;
@@ -76,7 +80,7 @@ export function crearDragonfish() {
     if (ruta === '/Remito/' && req.method === 'POST') {
       return conFalla('POST', () => {
         const error = moverStock([], cuerpo.FacturaDetalle);
-        if (error) return [400, { Message: error }];
+        if (error) return [400, null, error];
         return [201, df.agregarRemito({ ...cuerpo, ms: 1797700000000 + df.proximoNumero * 1000 })];
       });
     }
@@ -88,10 +92,16 @@ export function crearDragonfish() {
         return conFalla('PUT', () => {
           if (r.CompAfec.some((c) => c.TipoComprobante !== 99)) return [400, { Message: 'El comprobante está afectado y no se puede modificar' }];
           const error = moverStock(r.FacturaDetalle, cuerpo.FacturaDetalle);
-          if (error) return [400, { Message: error }];
+          if (error) return [400, null, error];
           const { FacturaDetalle, ...cab } = cuerpo;
           Object.assign(r, cab);
-          r.FacturaDetalle = FacturaDetalle.map((x, i) => renglon(x, i, r.Codigo));
+          // Como el real: la misma prenda se junta en el renglón que ya estaba (y queda el precio de ese renglón)
+          const juntos = [];
+          for (const x of FacturaDetalle) {
+            const ya = juntos.find((j) => claveStock(j) === claveStock(x));
+            if (ya) ya.Cantidad += x.Cantidad; else juntos.push({ ...x });
+          }
+          r.FacturaDetalle = juntos.map((x, i) => renglon(x, i, r.Codigo));
           total(r);
           return [200, r];
         });
